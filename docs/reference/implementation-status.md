@@ -6,23 +6,22 @@ on every target.
 
 ## Backend and platform
 
-- Hosted C11 is the only backend.
+- [Vyrun](../native.md) emits LLVM IR for a checked subset and retains
+  the hosted C11 backend for the broader bootstrap language.
 - Linux x86-64 with GCC or Clang is the primary tested target.
 - Raw Linux x86-64 syscalls use an external assembly register bridge. The
   command driver selects target-specific link inputs from the resolved target.
-- Explicit targets are selected by CLI, manifest, or host default. The current
-  exact triples are `x86_64-unknown-linux-gnu`,
-  `x86_64-unknown-linux-none`, and `x86_64-unknown-runes-none`.
-- There is no native object-code backend.
+- Six hosted targets cover Linux GNU, macOS and Windows GNU on x86-64
+  and AArch64. The CLI overrides the project target or inferred host.
+  Cross compilation checks binary formats independently of host execution.
 - The freestanding/kernel profile is incomplete and requires manual runtime and
   ABI work.
 - Generated internal symbols are deterministic, but only extern declarations
   and explicit link names are stable foreign ABI surfaces.
 - `#[interrupt]` signatures are checked, but C emission always fails; use an
   external assembly entry stub.
-- A value-producing `if` or `match` used directly as `return`'s expression
-  passes frontend checking but is not lowered. Assign it to the named result
-  first.
+- Direct LLVM emission supports `return if`. The C backend requires assigning
+  a value-producing `if` or `match` to the named result first.
 - Inline assembly and calling conventions are target/compiler dependent.
 
 ## Realm specialization

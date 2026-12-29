@@ -1,10 +1,22 @@
-<p align="center">
-  <img src="assets/runes_true.svg" alt="Runes" width="200"/>
-</p>
+# Vyrun
 
-<h1 align="center">Runes</h1>
+Vyrun is the next iteration of Runes. This experimental branch adds a direct
+LLVM backend and an optional verifier for changes to pure integer functions.
+It keeps the Runes frontend and C11 backend for existing programs.
 
-<p align="center">A systems-level programming language designed for writing operating systems, compilers, and tooling without sacrificing expressiveness.</p>
+```sh
+python3 -m pip install ziglang==0.14.1
+python3 vyrun run src/examples/native.vyr
+python3 vyrun build --release --target macos-arm64 src/examples/native.vyr -o build/demo
+python3 vyrun run --c src/examples/language_tour.runes
+```
+
+The first command installs the optional cross toolchain in your Python
+environment. On Windows use `python` in place of `python3`.
+See [native builds and verification](docs/native.md) for the six targets,
+the supported language subset, and a reproducible counterexample.
+
+## Runes v0.1 bootstrap
 
 ```runes
 -- The memory strategy lives on the function, not globally.
@@ -58,7 +70,7 @@ make test-sanitize # ASan/UBSan over every integration sample
 make clean    # removes binary
 ```
 
-No external dependencies. Pure C, zero third-party libraries.
+The bootstrap compiler builds from C11 without LLVM libraries.
 
 For a short walkthrough, see [Writing and Running Runes Programs](docs/getting-started.md).
 For the beginner-first language handbook, see
@@ -326,10 +338,10 @@ See `.planning/codebase/ARCHITECTURE.md` for the full pipeline design and `.plan
 | Parser (Phase 1) | v0.1 syntax covered by unit and integration tests |
 | Name resolution (Phase 2) | Modules, imports, methods, and nested scopes implemented |
 | Type checker (Phase 3) | Tested v0.1 core; diagnostics remain an active hardening area |
-| Code generation (Phase 4) | Executable core corpus emits warning-clean C11 |
+| Code generation (Phase 4) | C11 core corpus plus experimental native LLVM emission |
 
 The maintained sample inventory currently covers more than 200 positive and
-expected-negative programs. The executable generated-C inventory compiles 73
+expected-negative programs. The executable generated-C inventory compiles 134
 core programs with `-Wall -Wextra -Werror`; focused tests execute arenas, deep
 promotion, the scoped collector, closures, generics, slices, Unicode, modules,
 FFI attributes, checked arithmetic, and traps.
@@ -380,4 +392,4 @@ The compiler is a single-binary build (`make`), no linking step, no package mana
 
 ---
 
-_Bootstrap compiler written in C. The current backend emits C; self-hosting remains a long-term goal._
+_The compiler is written in C11. Vyrun emits LLVM IR or C11._

@@ -2740,26 +2740,58 @@ static bool emit_for_stmt(Codegen *cg, AstNode *stmt, int depth) {
   Type *capture_type = NULL;
   Type capture_pointer = {.kind = TY_POINTER};
   if (iter->kind == AST_RANGE_EXPR) {
-    if (stmt->as.for_stmt.cap_index) {
+    /* Evaluate both bounds once, in order, before introducing the by-value
+     * captures. Mutating either capture must not affect iteration. */
+    const char *current = format_name(cg, "__runes_range_%u", id);
+    const char *end = format_name(cg, "__runes_end_%u", id);
+    const char *index = stmt->as.for_stmt.cap_index;
+    bool inclusive = iter->as.range_expr.inclusive;
+    indent(cg->out, depth);
+    if (!emit_semantic_decl(cg, iter->resolved_type, current, stmt))
+      return false;
+    fputs(" = ", cg->out);
+    if (!emit_coerced_expr(cg, iter->resolved_type, iter->as.range_expr.start))
+      return false;
+    fputs(";\n", cg->out);
+    indent(cg->out, depth);
+    fputs("const ", cg->out);
+    if (!emit_semantic_decl(cg, iter->resolved_type, end, stmt))
+      return false;
+    fputs(" = ", cg->out);
+    if (!emit_coerced_expr(cg, iter->resolved_type, iter->as.range_expr.end))
+      return false;
+    fputs(";\n", cg->out);
+    if (index) {
       indent(cg->out, depth);
-      fprintf(cg->out, "size_t %s = 0;\n", stmt->as.for_stmt.cap_index);
+      fprintf(cg->out, "size_t __runes_i_%u = 0;\n", id);
     }
     indent(cg->out, depth);
-    fputs("for (", cg->out);
+    if (inclusive)
+      fprintf(cg->out, "for (bool __runes_more_%u = %s <= %s; "
+                       "__runes_more_%u;) {\n", id, current, end, id);
+    else
+      fprintf(cg->out, "while (%s < %s) {\n", current, end);
+
+    indent(cg->out, depth + 1);
     if (!emit_semantic_decl(cg, iter->resolved_type,
                             stmt->as.for_stmt.cap_value, stmt))
       return false;
-    fputs(" = ", cg->out);
-    if (!emit_expr(cg, iter->as.range_expr.start))
-      return false;
-    fprintf(cg->out, "; %s %s ", stmt->as.for_stmt.cap_value,
-            iter->as.range_expr.inclusive ? "<=" : "<");
-    if (!emit_expr(cg, iter->as.range_expr.end))
-      return false;
-    fprintf(cg->out, "; ++%s", stmt->as.for_stmt.cap_value);
-    if (stmt->as.for_stmt.cap_index)
-      fprintf(cg->out, ", ++%s", stmt->as.for_stmt.cap_index);
-    fputs(") {\n", cg->out);
+    fprintf(cg->out, " RUNES_MAYBE_UNUSED = %s;\n", current);
+    if (index) {
+      indent(cg->out, depth + 1);
+      fprintf(cg->out, "size_t %s RUNES_MAYBE_UNUSED = __runes_i_%u;\n",
+              index, id);
+    }
+    /* Advance before the body so continue is safe even on the final
+     * iteration of an inclusive range ending at the largest integer. */
+    indent(cg->out, depth + 1);
+    if (inclusive)
+      fprintf(cg->out, "if (%s == %s) __runes_more_%u = false; else { ",
+              current, end, id);
+    fprintf(cg->out, "++%s;", current);
+    if (index)
+      fprintf(cg->out, " ++__runes_i_%u;", id);
+    fputs(inclusive ? " }\n" : "\n", cg->out);
   } else if (iter->resolved_type && iter->resolved_type->kind == TY_ARRAY) {
     Type *element = iter->resolved_type->as.array.inner;
     capture_type = element;

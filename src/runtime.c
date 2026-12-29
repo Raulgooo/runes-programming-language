@@ -8,6 +8,9 @@
 #if defined(__linux__) && !defined(RUNES_FREESTANDING)
 #include <signal.h>
 #endif
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -367,10 +370,25 @@ void *runes_alloc_typed(size_t size, size_t align,
   return runes_alloc(size, align, line, column);
 }
 
+/* The Windows CRT requires _aligned_malloc and _aligned_free to be paired.
+ * All raw and dynamic allocations, including ordinary raw_alloc, share the
+ * same release path. GC and arena internals retain their own malloc/free. */
+static void *raw_try_alloc_aligned(size_t padded, size_t align) {
+#if defined(_WIN32)
+  return _aligned_malloc(padded, align);
+#else
+  return aligned_alloc(align, padded);
+#endif
+}
+
 void *runes_raw_alloc(size_t size, unsigned line, unsigned column) {
   if (size == 0)
     size = 1;
+#if defined(_WIN32)
+  void *result = raw_try_alloc_aligned(size, _Alignof(max_align_t));
+#else
   void *result = malloc(size);
+#endif
   if (!result)
     runes_runtime_fail("raw allocation failed", line, column);
   return result;
@@ -387,13 +405,19 @@ void *runes_raw_alloc_aligned(size_t size, size_t align, unsigned line,
   if (size > SIZE_MAX - (align - 1))
     runes_runtime_fail("raw allocation size overflow", line, column);
   size_t padded = (size + align - 1) & ~(align - 1);
-  void *result = aligned_alloc(align, padded);
+  void *result = raw_try_alloc_aligned(padded, align);
   if (!result)
     runes_runtime_fail("raw allocation failed", line, column);
   return result;
 }
 
-void runes_raw_free(void *pointer) { free(pointer); }
+void runes_raw_free(void *pointer) {
+#if defined(_WIN32)
+  _aligned_free(pointer);
+#else
+  free(pointer);
+#endif
+}
 
 static void *storage_try_allocate_dynamic_bytes(
     size_t bytes, size_t align) {
@@ -407,7 +431,7 @@ static void *storage_try_allocate_dynamic_bytes(
     return NULL;
   }
   size_t padded = (physical + align - 1) & ~(align - 1);
-  void *result = aligned_alloc(align, padded);
+  void *result = raw_try_alloc_aligned(padded, align);
   if (!result) {
     runes_storage_error = RUNES_STORAGE_OUT_OF_MEMORY;
     return NULL;
@@ -476,9 +500,10 @@ void *runes_storage_try_resize_dynamic(
     return NULL;
   if (pointer && initialized_bytes)
     memcpy(replacement, pointer, initialized_bytes);
-  free(pointer);
-  if (pointer)
+  if (pointer) {
+    runes_raw_free(pointer);
     runes_storage_counters.dynamic_releases++;
+  }
   return replacement;
 }
 
@@ -545,7 +570,7 @@ bool runes_storage_set_initialized_regional(
 
 void runes_storage_release_dynamic(void *pointer) {
   if (pointer) {
-    free(pointer);
+    runes_raw_free(pointer);
     runes_storage_counters.dynamic_releases++;
   }
 }

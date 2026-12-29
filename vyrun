@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Vyrun driver. Select the output ABI before type checking and linking."""
+
+import argparse
+import hashlib
+import importlib.util
+import os
+import platform
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+EXE = ".exe" if os.name == "nt" else ""
+FRONT = ROOT / ("runes" + EXE)
+TARGETS = {
+    f"{osname}-{cpu}": (arch + suffix, arch + zig_os)
+    for osname, suffix, zig_os in [
+        ("linux", "-unknown-linux-gnu", "-linux-gnu"),
+        ("macos", "-apple-darwin", "-macos"),
+        ("windows", "-w64-windows-gnu", "-windows-gnu"),
+    ]
+    for cpu, arch in [("x64", "x86_64"), ("arm64", "aarch64")]
+}
+ZIG_TRIPLE = dict(TARGETS.values())
+
+
+def fail(message):
+    print("vyrun: " + message, file=sys.stderr)
+    raise SystemExit(2)
+
+
+def execute(cmd, **kwargs):
+    return subprocess.run(cmd, check=True, **kwargs)
+
+
+def ensure_frontend():
+    if FRONT.exists():
+        stamp = FRONT.stat().st_mtime_ns
+        files = [ROOT / "Makefile"]
+        for folder in ("src", "src/utils", "src/tools"):
+            files.extend((ROOT / folder).glob("*.[ch]"))
+        if all(p.stat().st_mtime_ns <= stamp for p in files):
+            return
+    # Windows hosts can build the C11 frontend with the Zig wheel alone.
+    if os.name == "nt" or not shutil.which("make") or not shutil.which("gcc"):
+        zig = zig_binary()
+        if not zig:
+            fail("install Zig or a host C11 compiler and Make")
+        sources = next(
+            line.split("=", 1)[1].split()
+            for line in (ROOT / "Makefile").read_text().splitlines()
+            if line.startswith("CORE_SRCS =")
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT) as work:
+            binary = Path(work) / FRONT.name
+            # Windows-native Zig may otherwise pick the local MSVC SDK.
+            flags = []
+            if os.name == "nt":
+                machine = platform.machine().lower()
+                arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+                flags = ["-target", arch + "-windows-gnu"]
+            execute(
+                [
+                    zig,
+                    "cc",
+                    *flags,
+                    "-std=c11",
+                    "-Isrc",
+                    *sources,
+                    "src/main.c",
+                    "-o",
+                    binary,
+                ],
+                cwd=ROOT,
+            )
+            os.replace(binary, FRONT)
+    else:
+        execute(["make", "-s", "runes"], cwd=ROOT)
+    if not FRONT.exists():
+        fail("build the bootstrap compiler with make -B runes")
+
+
+def zig_binary():
+    if os.getenv("ZIG"):
+        return os.environ["ZIG"]
+    if shutil.which("zig"):
+        return shutil.which("zig")
+    wheel = importlib.util.find_spec("ziglang")
+    if wheel and wheel.origin:
+        binary = Path(wheel.origin).parent / ("zig" + EXE)
+        if binary.is_file():
+            return str(binary)
+    return None
+
+
+def toolchain(target, host, use_c, link):
+    zig = zig_binary()
+    if target not in ZIG_TRIPLE:
+        fail(f"{target} is freestanding. Use emit-c and a custom runtime.")
+    cross = target != host
+    if (
+        not cross
+        and os.name != "nt"
+        and use_c
+        and not os.getenv("ZIG")
+        and shutil.which(os.getenv("CC", "cc"))
+    ):
+        return [os.getenv("CC", "cc")]
+    if zig and (
+        cross or os.getenv("ZIG") or not shutil.which("clang") or os.name == "nt"
+    ):
+        return [zig, "cc", "-target", ZIG_TRIPLE[target]]
+    if cross and link:
+        fail(
+            "cross-linking requires Zig. Set ZIG to its executable or install ziglang==0.14.1"
+        )
+    if not shutil.which("clang"):
+        fail("install Clang or Zig for native code generation")
+    return ["clang", "--target=" + target]
+
+
+def runtime_objects(cc, flags, target):
+    # Hash only the bundled C runtime. Never cache user programs or link inputs.
+    src = ROOT / "src"
+    platform = (
+        "linux/x86_64/syscall.S"
+        if target == "x86_64-unknown-linux-gnu"
+        else "unsupported/linux_syscall.c"
+    )
+    sources = [src / "runtime.c", src / "utils/arena.c", src / "platform" / platform]
+    version = execute([*cc, "--version"], stdout=subprocess.PIPE).stdout
+    key = hashlib.sha256(version)
+    key.update(repr((cc, flags, target, str(ROOT))).encode())
+    for p in sources + sorted(src.rglob("*.h")):
+        key.update(str(p).encode())
+        key.update(p.read_bytes())
+    cache = ROOT / "build" / "runtime" / key.hexdigest()
+    cache.mkdir(parents=True, exist_ok=True)
+    objects = []
+    for source in sources:
+        obj = cache / (source.name + ".o")
+        if not obj.exists():
+            with tempfile.TemporaryDirectory(dir=cache) as stage:
+                new = Path(stage) / obj.name
+                execute([*cc, *flags, "-c", source, "-o", new])
+                os.replace(new, obj)
+        objects.append(obj)
+    return objects
+
+
+def cli(argv):
+    if argv and argv[0] == "targets":
+        for key, (triple, _) in TARGETS.items():
+            print(f"{key:16} {triple}")
+        return 0
+    if argv and argv[0] == "verify":
+        ensure_frontend()
+        return subprocess.run(
+            [sys.executable, ROOT / "src/tools/verify.py", *argv[1:]]
+        ).returncode
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Other commands: targets, verify --help. Pass program arguments after --.",
+    )
+    ap.add_argument(
+        "command",
+        choices=["check", "project", "emit-ir", "emit-c", "emit-obj", "build", "run"],
+    )
+    ap.add_argument("sources", nargs="*")
+    ap.add_argument("-o", "--output", type=Path)
+    ap.add_argument("--target", help="see vyrun targets")
+    ap.add_argument("--stdlib")
+    ap.add_argument("--project")
+    ap.add_argument("--module-path", action="append", default=[])
+    ap.add_argument("--no-prelude", action="store_true")
+    backend = ap.add_mutually_exclusive_group()
+    backend.add_argument(
+        "--native", action="store_true", help="direct LLVM backend (default)"
+    )
+    backend.add_argument(
+        "--c", action="store_true", help="bootstrap backend with the full C runtime"
+    )
+    profile = ap.add_mutually_exclusive_group()
+    profile.add_argument("--release", action="store_true", help="optimize with -O3")
+    profile.add_argument("--dev", action="store_true", help="fast -O0 build (default)")
+    ap.add_argument("--version", action="version", version="Vyrun 0.2.0-dev")
+    sep = argv.index("--") if "--" in argv else len(argv)
+    args = ap.parse_intermixed_args(argv[:sep])
+    extra = argv[sep + 1 :]
+    cmd = args.command
+    if extra and cmd not in ("run", "build"):
+        fail("-- arguments require run or build")
+    if args.output and cmd in ("check", "project", "run"):
+        fail("this command does not produce a named file")
+    if (args.c and cmd == "emit-ir") or (args.native and cmd == "emit-c"):
+        fail("incompatible output format and backend")
+    ensure_frontend()
+    opts = ["--no-prelude" if args.no_prelude else "--prelude"]
+    for key in ("target", "stdlib", "project"):
+        if getattr(args, key):
+            opts += ["--" + key, getattr(args, key)]
+    for folder in args.module_path:
+        opts += ["--module-path", folder]
+    if cmd == "check" and (args.native or args.c):
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / ("unit.c" if args.c else "unit.ll")
+            return subprocess.run(
+                [
+                    FRONT,
+                    *opts,
+                    *args.sources,
+                    "--emit-c" if args.c else "--emit-ir",
+                    unit,
+                ]
+            ).returncode
+    if cmd in ("check", "project"):
+        return subprocess.run(
+            [
+                FRONT,
+                *opts,
+                *(["--project-info"] if cmd == "project" else []),
+                *args.sources,
+            ]
+        ).returncode
+
+    target = execute(
+        [FRONT, *opts, "--target-info"],
+        capture_output=False,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+    host = execute(
+        [FRONT, "--host-info"], cwd=ROOT, stdout=subprocess.PIPE, text=True
+    ).stdout.strip()
+    if cmd == "run" and host != target:
+        fail(f"cannot run {target} on {host}. Use build instead.")
+    win = "windows" in target
+    suffix = {
+        "emit-ir": ".ll",
+        "emit-c": ".c",
+        "emit-obj": ".obj" if win else ".o",
+    }.get(cmd, ".exe" if win else "")
+    name = Path(args.sources[0]).stem if args.sources else "app"
+    dest = (args.output or Path("build") / (name + suffix)).absolute()
+    if cmd != "run":
+        protected = [Path(f).resolve() for f in args.sources]
+        protected.extend(
+            [
+                FRONT.resolve(),
+                Path(__file__).resolve(),
+                (ROOT / "runec").resolve(),
+                (ROOT / "Makefile").resolve(),
+            ]
+        )
+        if args.project:
+            protected.append(Path(args.project).resolve())
+        if dest.resolve() in protected or (
+            dest.exists()
+            and dest.suffix.lower() in {".vyr", ".runes", ".toml", ".h", ".py"}
+        ):
+            fail("output would overwrite an input or compiler")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    c = args.c or cmd == "emit-c"
+    # Stage in the destination filesystem and publish only successful outputs.
+    with tempfile.TemporaryDirectory(
+        prefix="vyrun-", dir=dest.parent if cmd != "run" else None
+    ) as work:
+        tmp = Path(work)
+        unit = tmp / ("unit.c" if c else "unit.ll")
+        execute([FRONT, *opts, *args.sources, "--emit-c" if c else "--emit-ir", unit])
+        result = unit
+        if cmd not in ("emit-c", "emit-ir"):
+            cc = toolchain(target, host, c, cmd != "emit-obj")
+            opt = ["-O3" if args.release else "-O0"]
+            flags = (
+                [*opt, "-std=c11", "-I", str(ROOT / "src")]
+                if c
+                else [*opt, "-Wno-override-module"]
+            )
+            obj = tmp / "unit.o"
+            execute([*cc, *flags, "-c", unit, "-o", obj])
+            result = obj
+            if cmd != "emit-obj":
+                objects = runtime_objects(cc, flags, target) if c else []
+                result = tmp / ("program.exe" if win else "program")
+                execute(
+                    [
+                        *cc,
+                        *opt,
+                        obj,
+                        *objects,
+                        *(["-lm"] if c else []),
+                        *(extra if cmd == "build" else []),
+                        "-o",
+                        result,
+                    ]
+                )
+                if cmd == "run":
+                    return subprocess.run([result, *extra]).returncode
+        os.replace(result, dest)
+        print(dest)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(cli(sys.argv[1:]))
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode if exc.returncode > 0 else 1)
+    except OSError as exc:
+        fail(str(exc))

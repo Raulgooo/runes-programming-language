@@ -9,7 +9,7 @@ PLATFORM_SRCS += src/platform/unsupported/linux_syscall.c
 endif
 RUNTIME_SRCS = src/runtime.c src/utils/arena.c $(PLATFORM_SRCS)
 
-CORE_SRCS = src/lexer.c src/parser.c src/ast.c src/monomorphize.c src/project.c src/target.c src/reachability.c src/utils/arena.c src/utils/strtab.c src/tools/ast_print.c src/symbol_table.c src/resolver.c src/types.c src/typecheck.c src/codegen.c
+CORE_SRCS = src/lexer.c src/parser.c src/ast.c src/monomorphize.c src/project.c src/target.c src/reachability.c src/utils/arena.c src/utils/strtab.c src/tools/ast_print.c src/symbol_table.c src/resolver.c src/types.c src/typecheck.c src/codegen.c src/native.c
 MAIN_SRC = src/main.c
 TARGET = runes
 LSP_TARGET = runes-lsp
@@ -24,7 +24,7 @@ install-zed:
 	bash editors/zed/install.bash
 	bash editors/zed/install-icons.bash
 
-$(TARGET): $(CORE_SRCS) $(MAIN_SRC)
+$(TARGET): $(CORE_SRCS) $(MAIN_SRC) $(wildcard src/*.h src/utils/*.h) Makefile
 	$(CC) $(CFLAGS) $(CORE_SRCS) $(MAIN_SRC) -o $(TARGET)
 
 $(LSP_TARGET): $(LSP_SRCS)
@@ -902,3 +902,17 @@ clean:
 
 debug: CFLAGS += -DDEBUG
 debug: $(TARGET)
+
+.PHONY: test-native test-cross test-verify
+test-native: $(TARGET)
+	@mkdir -p build
+	$(CC) $(CFLAGS) src/tests/targets_test.c src/target.c -o build/targets_test
+	./build/targets_test
+	python3 src/tests/host_test.py ./$(TARGET)
+	python3 src/tests/native_test.py ./vyrun
+
+test-cross: $(TARGET)
+	python3 src/tests/native_cross_test.py ./vyrun
+
+test-verify: $(TARGET)
+	python3 src/tests/verify_test.py --replay -v

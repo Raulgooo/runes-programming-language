@@ -1,0 +1,3 @@
+f units(ms: u32, idle: bool) = r: u32 {
+    r = if idle or ms == 0 { 0 as u32 } else { (ms - 1) / 100 + 1 }
+}

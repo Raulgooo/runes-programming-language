@@ -17,8 +17,8 @@ mod math
 ```
 
 For an external `mod name`, the loader searches for exactly one of
-`name.runes` or `name/mod.runes`, first beside the declaring file and then in
-configured module roots. Both forms at one location are ambiguous. Multiple
+`name.vyr`, `name/mod.vyr`, `name.runes` or `name/mod.runes`, first beside the declaring file and then in
+configured module roots. Multiple forms at one location are ambiguous. Multiple
 root matches are ambiguous. No match is an error.
 
 A flat `name.runes` module resolves child modules beneath `name/`. Canonical
@@ -82,7 +82,7 @@ does not relax type, unsafe, realm, or lifetime rules.
 
 ## Projects
 
-A project uses a strict `runes.toml`:
+Projects use `vyrun.toml` or the legacy `runes.toml`. The following example uses the shared schema.
 
 ```toml
 [project]
@@ -184,8 +184,8 @@ required because the v0.1 C backend refuses to emit it.
 
 `#[cfg]` accepts `target_arch`, `target_os`, and `target_env` string
 comparisons; bare `hosted` and `freestanding`; and `all(...)`, `any(...)`, and
-`not(...)`. Supported exact target triples are
-`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-none`, and
+`not(...)`. See the [hosted target list](../native.md#targets). The freestanding profiles are
+`x86_64-unknown-linux-none` and
 `x86_64-unknown-runes-none`.
 
 ## Inline assembly
@@ -245,6 +245,9 @@ The exact signatures are authoritative in
 
 ## Compiler commands
 
+See [Vyrun](../native.md) for native builds and verification. The legacy
+C driver provides these commands.
+
 ```bash
 runec check [OPTIONS] [FILE...]
 runec emit-c [OPTIONS] [FILE...] [-o OUTPUT.c]
@@ -265,8 +268,8 @@ built program. Environment variables are `CC`, `CFLAGS`, `RUNES_PATH`, and
 `RUNES_STDLIB`.
 
 The lower-level compiler supports `--lex-only`, `--parse-only`, `--dump-ast`,
-`--emit-c FILE`, the project/module options, `--target-info`, and
-`--project-info`.
+`--emit-c FILE`, `--emit-ir FILE`, the project/module options, `--target-info`,
+`--host-info` and `--project-info`.
 
 The standard namespace materializes top-level child modules from actual
 `std.<child>` references, then the compiler performs whole-program

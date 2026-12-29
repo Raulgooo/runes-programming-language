@@ -2,8 +2,10 @@
 
 #include "ast.h"
 #include "codegen.h"
+#include "host.h"
 #include "lexer.h"
 #include "monomorphize.h"
+#include "native.h"
 #include "parser.h"
 #include "project.h"
 #include "reachability.h"
@@ -16,6 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 typedef struct {
   bool lex_only;
@@ -26,6 +32,7 @@ typedef struct {
   bool project_info;
   bool target_info;
   const char *emit_c_filename;
+  const char *emit_ir_filename;
   const char *project_filename;
   const char *stdlib_path;
   const char *target_name;
@@ -247,20 +254,6 @@ static bool prune_cfg_list(SourceLoader *loader, const char *path,
   return true;
 }
 
-static char *path_directory(const char *path) {
-  const char *slash = strrchr(path, '/');
-  size_t length = slash ? (size_t)(slash - path) : 1;
-  const char *start = slash ? path : ".";
-  if (slash == path)
-    length = 1;
-  char *result = malloc(length + 1);
-  if (!result)
-    return NULL;
-  memcpy(result, start, length);
-  result[length] = '\0';
-  return result;
-}
-
 static char *path_join(const char *left, const char *right) {
   size_t left_length = strlen(left);
   size_t right_length = strlen(right);
@@ -369,57 +362,67 @@ typedef struct {
   char *child_base;
 } ModuleLocation;
 
+/* A module has one definition, including across legacy and new suffixes.
+ * Accumulate candidates for both name.<ext> and name/mod.<ext>. */
+static bool find_source(SourceLoader *loader, const char *name,
+                        const char *directory, const char *stem, char **found) {
+  static const char extensions[][sizeof(".runes")] = {".vyr", ".runes"};
+  size_t length = strlen(stem);
+  char *filename = length <= SIZE_MAX - sizeof(".runes")
+                       ? malloc(length + sizeof(".runes"))
+                       : NULL;
+  if (!filename) {
+    source_loader_oom(loader);
+    return false;
+  }
+  memcpy(filename, stem, length);
+  for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
+    memcpy(filename + length, extensions[i], sizeof(extensions[i]));
+    char *path = path_join(directory, filename);
+    if (!path) {
+      free(filename);
+      source_loader_oom(loader);
+      return false;
+    }
+    if (!regular_file_exists(path)) {
+      free(path);
+      continue;
+    }
+    if (*found) {
+      fprintf(stderr, "Module '%s' is ambiguous: both %s and %s exist\n",
+              name, *found, path);
+      loader->had_error = true;
+      free(path);
+      free(filename);
+      return false;
+    }
+    *found = path;
+  }
+  free(filename);
+  return true;
+}
+
 static int locate_module_in_directory(SourceLoader *loader, const char *name,
                                       const char *base,
                                       ModuleLocation *location) {
-  char *flat_name = malloc(strlen(name) + sizeof(".runes"));
-  if (!flat_name) {
-    source_loader_oom(loader);
-    return -1;
-  }
-  sprintf(flat_name, "%s.runes", name);
-  char *flat = path_join(base, flat_name);
-  free(flat_name);
   char *directory = path_join(base, name);
-  char *nested = directory ? path_join(directory, "mod.runes") : NULL;
-  if (!flat || !directory || !nested) {
+  char *source = NULL;
+  if (!directory) {
     source_loader_oom(loader);
-    free(flat);
-    free(directory);
-    free(nested);
     return -1;
   }
-  bool has_flat = regular_file_exists(flat);
-  bool has_nested = regular_file_exists(nested);
-  if (has_flat && has_nested) {
-    fprintf(stderr, "Module '%s' is ambiguous: both %s and %s exist\n", name,
-            flat, nested);
-    loader->had_error = true;
-    free(flat);
+  if (!find_source(loader, name, base, name, &source) ||
+      !find_source(loader, name, directory, "mod", &source)) {
     free(directory);
-    free(nested);
+    free(source);
     return -1;
   }
-  if (!has_flat && !has_nested) {
-    free(flat);
+  if (!source) {
     free(directory);
-    free(nested);
     return 0;
   }
-  location->source_path = has_flat ? flat : nested;
-  location->child_base = has_flat ? directory : path_directory(nested);
-  if (has_flat)
-    free(nested);
-  else {
-    free(flat);
-    free(directory);
-  }
-  if (!location->child_base) {
-    source_loader_oom(loader);
-    free(location->source_path);
-    location->source_path = NULL;
-    return -1;
-  }
+  location->source_path = source;
+  location->child_base = directory;
   return 1;
 }
 
@@ -490,7 +493,7 @@ static bool load_external_modules(SourceLoader *loader, AstNode *declaration,
         free(directory);
         return false;
       }
-      char *canonical = realpath(location.source_path, NULL);
+      char *canonical = runes_host_realpath(location.source_path);
       if (!canonical) {
         perror("realpath");
         loader->had_error = true;
@@ -579,8 +582,9 @@ static void print_usage(const char *prog) {
   fprintf(stderr, "  --lex-only    Only run the lexer and dump tokens\n");
   fprintf(stderr, "  --parse-only  Only run the parser and check syntax\n");
   fprintf(stderr, "  --dump-ast    Parse and dump the Abstract Syntax Tree\n");
+  fprintf(stderr, "  --emit-ir FILE Emit LLVM IR for native compilation\n");
   fprintf(stderr, "  --emit-c FILE Emit C after successful analysis\n");
-  fprintf(stderr, "  --project FILE Use an explicit runes.toml manifest\n");
+  fprintf(stderr, "  --project FILE Use an explicit vyrun.toml or runes.toml manifest\n");
   fprintf(stderr, "  --module-path DIR Add a module search root\n");
   fprintf(stderr, "  --stdlib DIR Use DIR as the standard library root\n");
   fprintf(stderr, "  --target TRIPLE Select the compilation target\n");
@@ -588,6 +592,7 @@ static void print_usage(const char *prog) {
   fprintf(stderr, "  --no-prelude Do not load runtime declarations\n");
   fprintf(stderr, "  --project-info Print resolved project configuration\n");
   fprintf(stderr, "  --target-info Print the resolved target triple\n");
+  fprintf(stderr, "  --host-info   Print the host triple without loading a project\n");
 }
 
 static Config parse_args(int argc, char **argv) {
@@ -613,6 +618,12 @@ static Config parse_args(int argc, char **argv) {
       config.project_info = true;
     } else if (strcmp(argv[i], "--target-info") == 0) {
       config.target_info = true;
+    } else if (strcmp(argv[i], "--emit-ir") == 0) {
+      if (++i >= argc) {
+        fprintf(stderr, "--emit-ir requires an output filename\n");
+        exit(1);
+      }
+      config.emit_ir_filename = argv[i];
     } else if (strcmp(argv[i], "--emit-c") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "--emit-c requires an output filename\n");
@@ -652,6 +663,10 @@ static Config parse_args(int argc, char **argv) {
       config.filenames[config.file_count++] = argv[i];
     }
   }
+  if (config.emit_ir_filename && config.emit_c_filename) {
+    fprintf(stderr, "--emit-ir and --emit-c are mutually exclusive\n");
+    exit(1);
+  }
   if (config.with_prelude && config.no_prelude) {
     fprintf(stderr, "--prelude and --no-prelude cannot be used together\n");
     exit(1);
@@ -667,10 +682,11 @@ static bool directory_contains(const char *directory, const char *filename) {
 }
 
 static char *canonical_stdlib_candidate(const char *candidate) {
-  char *canonical = realpath(candidate, NULL);
+  char *canonical = runes_host_realpath(candidate);
   if (!canonical)
     return NULL;
-  if (!directory_contains(canonical, "mod.runes")) {
+  if (!directory_contains(canonical, "mod.vyr") &&
+      !directory_contains(canonical, "mod.runes")) {
     free(canonical);
     return NULL;
   }
@@ -692,10 +708,10 @@ static char *discover_stdlib(const Config *config, const char *executable) {
       fprintf(stderr, "Invalid RUNES_STDLIB directory: %s\n", environment);
     return result;
   }
-  char *canonical_executable = realpath(executable, NULL);
+  char *canonical_executable = runes_host_executable_path(executable);
   if (!canonical_executable)
     return NULL;
-  char *binary_directory = path_directory(canonical_executable);
+  char *binary_directory = runes_host_path_directory(canonical_executable);
   free(canonical_executable);
   if (!binary_directory)
     return NULL;
@@ -756,20 +772,23 @@ static AstNode *load_named_root_module(SourceLoader *loader, Arena *arena,
   char *module_base = NULL;
   if (regular_file_exists(root)) {
     module_file = strdup(root);
-    module_base = path_directory(root);
+    module_base = runes_host_path_directory(root);
   } else {
-    module_file = path_join(root, "mod.runes");
+    if (!find_source(loader, name, root, "mod", &module_file)) {
+      free(module_file);
+      return NULL;
+    }
     module_base = strdup(root);
   }
   if (!module_file || !module_base || !regular_file_exists(module_file)) {
-    fprintf(stderr, "Module dependency '%s' has no mod.runes at %s\n", name,
+    fprintf(stderr, "Module dependency '%s' has no mod.vyr or mod.runes at %s\n", name,
             root);
     free(module_file);
     free(module_base);
     loader->had_error = true;
     return NULL;
   }
-  char *canonical = realpath(module_file, NULL);
+  char *canonical = runes_host_realpath(module_file);
   free(module_file);
   if (!canonical) {
     perror("realpath");
@@ -809,7 +828,7 @@ static bool materialize_std_child(SourceLoader *loader, AstNode *standard,
   ModuleLocation location;
   if (!locate_module(loader, name, root, &location))
     return false;
-  char *canonical = realpath(location.source_path, NULL);
+  char *canonical = runes_host_realpath(location.source_path);
   if (!canonical) {
     perror("realpath");
     loader->had_error = true;
@@ -1071,7 +1090,80 @@ static bool materialize_standard_references(SourceLoader *loader,
   return true;
 }
 
+static FILE *temporary_ir(void) {
+#ifdef _WIN32
+  /* The Windows CRT's tmpfile uses the drive root, which can be read-only.
+   * Reserve the name exclusively and delete it when the last handle closes. */
+  char *name = _tempnam(getenv("TEMP"), "vyr");
+  if (!name)
+    return NULL;
+  int fd = _open(name, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY |
+                           _O_TEMPORARY | _O_NOINHERIT,
+                 _S_IREAD | _S_IWRITE);
+  free(name);
+  if (fd < 0)
+    return NULL;
+  FILE *file = _fdopen(fd, "w+b");
+  if (!file)
+    _close(fd);
+  return file;
+#else
+  return tmpfile();
+#endif
+}
+
+/* Some unsupported constructs are detected during lowering. Stage the IR
+ * before opening the destination so a refusal preserves the last good IR. */
+static bool emit_ir_file(const char *path, AstNode *program, TypeContext *types,
+                         const RunesTarget *target) {
+  FILE *staged = temporary_ir();
+  if (!staged) {
+    perror("temporary LLVM IR");
+    return false;
+  }
+  if (!native_emit_ir(staged, program, types, target) ||
+      fflush(staged) != 0 || fseek(staged, 0, SEEK_SET) != 0) {
+    if (ferror(staged))
+      perror("temporary LLVM IR");
+    fclose(staged);
+    return false;
+  }
+  FILE *out = fopen(path, "wb");
+  if (!out) {
+    perror(path);
+    fclose(staged);
+    return false;
+  }
+  char buffer[16384];
+  size_t n;
+  bool ok = true;
+  while ((n = fread(buffer, 1, sizeof(buffer), staged)) > 0) {
+    if (fwrite(buffer, 1, n, out) != n) {
+      ok = false;
+      break;
+    }
+  }
+  if (ferror(staged))
+    ok = false;
+  if (fclose(staged) != 0)
+    ok = false;
+  if (fclose(out) != 0)
+    ok = false;
+  if (!ok)
+    fprintf(stderr, "Could not write LLVM IR to %s\n", path);
+  return ok;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "--host-info") == 0) {
+    const char *host = runes_target_host_triple();
+    if (!host) {
+      fprintf(stderr, "Cannot infer a supported host target\n");
+      return 1;
+    }
+    puts(host);
+    return 0;
+  }
   Config config = parse_args(argc, argv);
   bool had_error = false;
   RunesProject project;
@@ -1115,7 +1207,7 @@ int main(int argc, char **argv) {
   }
   if (config.file_count == 0 && !config.project_info) {
     if (!has_project) {
-      fprintf(stderr, "No input file and no runes.toml project found\n");
+      fprintf(stderr, "No input file and no vyrun.toml or runes.toml project found\n");
       print_usage(argv[0]);
       had_error = true;
       goto early_cleanup;
@@ -1137,7 +1229,7 @@ int main(int argc, char **argv) {
   const char *environment_paths = getenv("RUNES_PATH");
   if (environment_paths)
     for (const char *p = environment_paths; *p; p++)
-      if (*p == ':')
+      if (*p == RUNES_PATH_DELIMITER[0])
         maximum_paths++;
   if (environment_paths && *environment_paths)
     maximum_paths++;
@@ -1156,7 +1248,7 @@ int main(int argc, char **argv) {
     }
   }
   for (int i = 0; i < config.module_path_count; i++) {
-    char *canonical = realpath(config.module_paths[i], NULL);
+    char *canonical = runes_host_realpath(config.module_paths[i]);
     if (!canonical) {
       perror(config.module_paths[i]);
       had_error = true;
@@ -1171,9 +1263,9 @@ int main(int argc, char **argv) {
       had_error = true;
       goto early_cleanup;
     }
-    for (char *part = strtok_r(copy, ":", &state); part;
-         part = strtok_r(NULL, ":", &state)) {
-      char *canonical = realpath(part, NULL);
+    for (char *part = strtok_r(copy, RUNES_PATH_DELIMITER, &state); part;
+         part = strtok_r(NULL, RUNES_PATH_DELIMITER, &state)) {
+      char *canonical = runes_host_realpath(part);
       if (!canonical) {
         perror(part);
         free(copy);
@@ -1187,7 +1279,7 @@ int main(int argc, char **argv) {
 
   if (config.project_info) {
     if (!has_project) {
-      fprintf(stderr, "No runes.toml project found\n");
+      fprintf(stderr, "No vyrun.toml or runes.toml project found\n");
       had_error = true;
       goto early_cleanup;
     }
@@ -1226,7 +1318,7 @@ int main(int argc, char **argv) {
 
   if (config.lex_only) {
     for (int i = 0; i < config.file_count; i++) {
-      char *canonical = realpath(config.filenames[i], NULL);
+      char *canonical = runes_host_realpath(config.filenames[i]);
       if (!canonical) {
         perror(config.filenames[i]);
         had_error = true;
@@ -1253,11 +1345,15 @@ int main(int argc, char **argv) {
   }
 
   if (config.with_prelude) {
-    char *prelude = path_join(stdlib_root, "prelude.runes");
-    char *canonical = prelude ? realpath(prelude, NULL) : NULL;
+    char *prelude = NULL;
+    if (!find_source(&loader, "prelude", stdlib_root, "prelude", &prelude)) {
+      free(prelude);
+      goto cleanup;
+    }
+    char *canonical = prelude ? runes_host_realpath(prelude) : NULL;
     free(prelude);
     if (!canonical) {
-      fprintf(stderr, "Standard library has no prelude.runes: %s\n",
+      fprintf(stderr, "Standard library has no prelude.vyr or prelude.runes: %s\n",
               stdlib_root);
       had_error = true;
       goto cleanup;
@@ -1274,12 +1370,16 @@ int main(int argc, char **argv) {
 
   bool inject_std_namespace = stdlib_root != NULL;
   if (inject_std_namespace) {
-    char *standard_manifest = path_join(stdlib_root, "mod.runes");
+    char *standard_manifest = NULL;
+    if (!find_source(&loader, "std", stdlib_root, "mod", &standard_manifest)) {
+      free(standard_manifest);
+      goto cleanup;
+    }
     char *canonical_standard =
-        standard_manifest ? realpath(standard_manifest, NULL) : NULL;
+        standard_manifest ? runes_host_realpath(standard_manifest) : NULL;
     free(standard_manifest);
     for (int i = 0; canonical_standard && i < config.file_count; i++) {
-      char *canonical_input = realpath(config.filenames[i], NULL);
+      char *canonical_input = runes_host_realpath(config.filenames[i]);
       if (canonical_input && strcmp(canonical_input, canonical_standard) == 0)
         inject_std_namespace = false;
       free(canonical_input);
@@ -1307,7 +1407,7 @@ int main(int argc, char **argv) {
   }
 
   for (int i = 0; i < config.file_count; i++) {
-    char *canonical = realpath(config.filenames[i], NULL);
+    char *canonical = runes_host_realpath(config.filenames[i]);
     if (!canonical) {
       perror(config.filenames[i]);
       had_error = true;
@@ -1317,7 +1417,7 @@ int main(int argc, char **argv) {
       if (inject_std_namespace &&
           path_is_within_directory(canonical, stdlib_root)) {
         /*
-         * The file is already reachable through std/mod.runes. Analyze that
+         * The file is already reachable through the std root. Analyze that
          * single AST instance in its module context; do not append its
          * declarations again at the program root.
          */
@@ -1329,7 +1429,7 @@ int main(int argc, char **argv) {
       had_error = true;
       goto cleanup;
     }
-    char *base = path_directory(canonical);
+    char *base = runes_host_path_directory(canonical);
     if (!base) {
       fprintf(stderr, "Out of memory while resolving source path %s\n",
               canonical);
@@ -1411,6 +1511,12 @@ int main(int argc, char **argv) {
   }
 
   reachability_mark(program);
+
+  if (config.emit_ir_filename &&
+      !emit_ir_file(config.emit_ir_filename, program, &tctx, &target)) {
+    had_error = true;
+    goto cleanup;
+  }
 
   if (config.emit_c_filename) {
     FILE *out = fopen(config.emit_c_filename, "wb");

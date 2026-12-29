@@ -137,6 +137,10 @@ cc=${CC:-gcc}
 read -r -a env_cflags <<< "${CFLAGS:-}"
 platform_sources=()
 resolved_target=$("$COMPILER" "${compiler_args[@]}" --target-info)
+if [[ "$resolved_target" != "$("$COMPILER" --host-info)" ]]; then
+  echo "runec: the host C compiler cannot target $resolved_target. Use ./vyrun build --c --target $resolved_target" >&2
+  exit 2
+fi
 if [[ "$resolved_target" == x86_64-unknown-linux-* ]]; then
   platform_sources+=("$ROOT/src/platform/linux/x86_64/syscall.S")
 else

@@ -1,0 +1,16 @@
+#[cfg(target_os = "linux")]
+f platform() = name: str { name = "Linux" }
+
+#[cfg(target_os = "macos")]
+f platform() = name: str { name = "macOS" }
+
+#[cfg(target_os = "windows")]
+f platform() = name: str { name = "Windows" }
+
+f units(ms: u32, idle: bool) = r: u32 {
+    r = if idle or ms == 0 { 0 as u32 } else { (ms - 1) / 100 + 1 }
+}
+
+f main() {
+    print("Vyrun / ", platform(), " / ", units(4200, false), " ", units(4200, true))
+}

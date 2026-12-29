@@ -81,10 +81,12 @@ feature.
 | Feature | Implementation evidence | Representative tests | Reference | Status |
 |---|---|---|---|---|
 | Project manifests and local dependencies | `project.c`, `runec` | project fixtures | [Projects](reference/modules-ffi-tooling.md#projects) | Complete |
-| Explicit targets and declaration `#[cfg]` | `target.c`, `main.c`, `runec` | target tooling tests, `core_codegen_cfg.runes` | [Attributes](reference/modules-ffi-tooling.md#attribute-matrix) | Complete for three x86-64 bootstrap triples |
+| Explicit targets and declaration `#[cfg]` | `target.c`, `main.c`, `runec` | target tooling tests, `core_codegen_cfg.runes` | [Attributes](reference/modules-ffi-tooling.md#attribute-matrix) | Six hosted and two freestanding profiles |
 | Import-driven std loading and reachability-based C emission | `main.c`, `reachability.c`, `codegen.c` | lazy-std fixture, `core_codegen_reachability.runes` | [Commands](reference/modules-ffi-tooling.md#compiler-commands) | Complete; explicit project modules remain eager |
 | Check, run, build, emit-C, project commands | `runec`, `main.c` | `test-tooling` | [Commands](reference/modules-ffi-tooling.md#compiler-commands) | Complete |
 | Core, bytes, borrowed/owning text, vector, formatting, parsing, static I/O, lexical paths, and owning hosted files | `src/std/` | result/bytes/text/String/Vec/format/parse/I/O suites, real standard-stream integration, path lexical/realm/failure coverage, and real/fake filesystem, descriptor, realm, strict-C, and sanitizer coverage | [Standard library](reference/standard-library.md), [I/O](reference/io.md), [Paths](reference/path.md), [Filesystem](reference/fs.md) | Complete for documented M0-M7 surface |
 | General standard library | `src/std/` | n/a | [Status](reference/implementation-status.md#standard-library) | Partial beyond documented surface |
 | Variadics, overloads, async, macros, const generics | deliberate omission | rejection/absence | [Unsupported features](reference/implementation-status.md#unsupported-language-features) | Unsupported |
-| Native backend and complete freestanding target | deliberate omission | n/a | [Backend](reference/implementation-status.md#backend-and-platform) | Unsupported |
+| Native LLVM backend | `native.c`, `vyrun` | `native_test.py`, `native_cross_test.py` | [Native builds](native.md) | Partial |
+| Relational verification | `tools/verify.py` | `verify_test.py` | [Verify a change](native.md#verify-a-change) | Partial |
+| Complete freestanding target | custom runtime required | n/a | [Backend](reference/implementation-status.md#backend-and-platform) | Unsupported |
