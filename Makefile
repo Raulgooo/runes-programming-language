@@ -916,3 +916,7 @@ test-cross: $(TARGET)
 
 test-verify: $(TARGET)
 	python3 src/tests/verify_test.py --replay -v
+
+.PHONY: test-native-inventory
+test-native-inventory: $(TARGET)
+	python3 src/tests/native_inventory.py

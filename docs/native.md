@@ -108,6 +108,7 @@ equivalence, general memory safety or execution speed.
 ```sh
 make test-native
 make test-cross
+make test-native-inventory
 make test-verify
 make test test-samples test-codegen
 ```
@@ -117,3 +118,10 @@ cases with C, and tests failed builds. The cross suite checks machine identifier
 object kinds, executable headers and host output. Only running a program on its
 destination validates that host. The broader bootstrap regression suite expects
 Linux x86-64.
+
+The initial Linux x86-64 native inventory compiles 20 of the 134 bootstrap
+fixtures directly. Fifteen match the C output and five detect the same invalid
+operations. The other 114 require C emission. Run `make test-native-inventory`
+to update these counts and see the first unsupported construct in each program.
+The check fails on a regression in an existing case, a frontend failure or an
+invalid LLVM module.
